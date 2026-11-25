@@ -1,0 +1,19 @@
+# AWS 자격 증명과 비밀 값은 절대 올리지 않는다
+.env
+.env.*
+.aws/
+*.pem
+credentials
+config.local.*
+
+# 빌드 결과
+*.zip
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+
+# 편집기
+.vscode/
+.DS_Store
+Thumbs.db

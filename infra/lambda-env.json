@@ -1,0 +1,6 @@
+{
+  "Variables": {
+    "TABLE_NAME": "deptroom-chunks",
+    "ALLOW_ORIGIN": "http://deptroom-web-2022018713.s3-website.ap-northeast-2.amazonaws.com"
+  }
+}

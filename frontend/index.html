@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>학과방 물품 대여 안내 챗봇</title>
+<style>
+  body { font-family: "Malgun Gothic", system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 22px; }
+  form { display: flex; gap: 8px; }
+  input { flex: 1; padding: 10px; font-size: 15px; border: 1px solid #bbb; border-radius: 6px; }
+  button { padding: 10px 16px; font-size: 15px; border: 0; border-radius: 6px; background: #2b6cb0; color: #fff; cursor: pointer; }
+  button:disabled { background: #999; }
+  #result { margin-top: 24px; white-space: pre-wrap; }
+  .answer { padding: 12px; background: #f4f6f8; border-radius: 6px; }
+  details { margin-top: 10px; }
+  .source { margin: 6px 0 0 4px; font-size: 14px; color: #444; }
+  .error { color: #c53030; }
+</style>
+</head>
+<body>
+<h1>학과방 물품 대여 안내 챗봇</h1>
+<p>우산, USB-C 충전기 대여 규칙을 물어보세요.</p>
+<form id="ask-form">
+  <input id="question" placeholder="예: 충전기 빌리려면 뭘 가져가요?" autocomplete="off" required>
+  <button id="send" type="submit">질문</button>
+</form>
+<div id="result"></div>
+
+<script>
+// 5단계에서 API Gateway 배포 후 나온 호출 URL로 바꾼다.
+const API_URL = "https://REPLACE_ME.execute-api.ap-northeast-2.amazonaws.com/dev/ask";
+
+const form = document.getElementById("ask-form");
+const result = document.getElementById("result");
+const sendBtn = document.getElementById("send");
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+form.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const question = document.getElementById("question").value.trim();
+  if (!question) return;
+  sendBtn.disabled = true;
+  result.replaceChildren(el("p", "", "답변을 기다리는 중..."));
+  try {
+    const res = await fetch(API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    const box = el("div", "answer", data.answer);
+    result.replaceChildren(box);
+    if (data.sources && data.sources.length) {
+      const details = el("details");
+      details.append(el("summary", "", "근거 보기"));
+      for (const s of data.sources) {
+        details.append(el("div", "source", `${s.file_name}  “${s.text}”`));
+      }
+      result.append(details);
+    }
+  } catch (err) {
+    result.replaceChildren(el("p", "error", `오류: ${err.message}`));
+  } finally {
+    sendBtn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
