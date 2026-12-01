@@ -1,0 +1,3 @@
+# 셸 스크립트는 Windows에서도 LF로 유지 (CRLF면 컨테이너에서 /bin/sh^M 오류)
+*.sh text eol=lf
+Dockerfile text eol=lf
