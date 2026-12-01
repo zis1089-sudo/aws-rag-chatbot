@@ -17,3 +17,6 @@ node_modules/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# 3주차: 리소스 ID 기록 파일
+infra/week3/state.json

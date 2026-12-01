@@ -5,35 +5,49 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>학과방 물품 대여 안내 챗봇</title>
 <style>
-  body { font-family: "Malgun Gothic", system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }
-  h1 { font-size: 22px; }
-  form { display: flex; gap: 8px; }
+  body { font-family: "Malgun Gothic", system-ui, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .sub { color: #555; margin-top: 0; }
+  form { display: flex; gap: 8px; margin-top: 16px; }
   input { flex: 1; padding: 10px; font-size: 15px; border: 1px solid #bbb; border-radius: 6px; }
   button { padding: 10px 16px; font-size: 15px; border: 0; border-radius: 6px; background: #2b6cb0; color: #fff; cursor: pointer; }
-  button:disabled { background: #999; }
-  #result { margin-top: 24px; white-space: pre-wrap; }
-  .answer { padding: 12px; background: #f4f6f8; border-radius: 6px; }
-  details { margin-top: 10px; }
+  button:disabled { background: #999; cursor: default; }
+  .examples { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .examples button { background: #edf2f7; color: #2d3748; font-size: 13px; padding: 6px 10px; }
+  #log { margin-top: 24px; display: flex; flex-direction: column; gap: 16px; }
+  .q { font-weight: bold; }
+  .answer { margin-top: 6px; padding: 12px; background: #f4f6f8; border-radius: 6px; white-space: pre-wrap; }
+  .answer.none { background: #fffaf0; }
+  .answer.err { background: #fff5f5; color: #c53030; }
+  details { margin-top: 8px; }
+  summary { cursor: pointer; color: #2b6cb0; }
   .source { margin: 6px 0 0 4px; font-size: 14px; color: #444; }
-  .error { color: #c53030; }
+  .source code { color: #666; font-size: 12px; }
+  .meta { font-size: 12px; color: #888; margin-top: 4px; }
 </style>
 </head>
 <body>
 <h1>학과방 물품 대여 안내 챗봇</h1>
-<p>우산, USB-C 충전기 대여 규칙을 물어보세요.</p>
+<p class="sub">우산, USB-C 충전기 대여 규칙을 물어보세요. 답변 아래 "근거 보기"에서 안내문 원문을 확인할 수 있어요.</p>
+
 <form id="ask-form">
-  <input id="question" placeholder="예: 충전기 빌리려면 뭘 가져가요?" autocomplete="off" required>
+  <input id="question" maxlength="300" placeholder="예: 충전기 빌리려면 뭘 가져가요?" autocomplete="off" required>
   <button id="send" type="submit">질문</button>
 </form>
-<div id="result"></div>
+<div class="examples" id="examples">
+  <button type="button">충전기 빌리려면 뭘 가져가요?</button>
+  <button type="button">금요일에 빌린 우산은 토요일에 돌려줘야 하나요?</button>
+  <button type="button">지금 학과방에 우산이 몇 개 남았어요?</button>
+</div>
+<div id="log"></div>
 
 <script>
-// 5단계에서 API Gateway 배포 후 나온 호출 URL로 바꾼다.
 const API_URL = "https://zt5sol6pq6.execute-api.ap-northeast-2.amazonaws.com/dev/ask";
 
 const form = document.getElementById("ask-form");
-const result = document.getElementById("result");
+const input = document.getElementById("question");
 const sendBtn = document.getElementById("send");
+const log = document.getElementById("log");
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -42,36 +56,56 @@ function el(tag, cls, text) {
   return e;
 }
 
-form.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const question = document.getElementById("question").value.trim();
-  if (!question) return;
+async function ask(question) {
   sendBtn.disabled = true;
-  result.replaceChildren(el("p", "", "답변을 기다리는 중..."));
+  const item = el("div");
+  item.append(el("div", "q", "Q. " + question));
+  const answer = el("div", "answer", "답변을 만드는 중... (최대 30초 정도 걸릴 수 있어요)");
+  item.append(answer);
+  log.prepend(item);
+  const started = performance.now();
   try {
     const res = await fetch(API_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-
-    const box = el("div", "answer", data.answer);
-    result.replaceChildren(box);
-    if (data.sources && data.sources.length) {
-      const details = el("details");
-      details.append(el("summary", "", "근거 보기"));
-      for (const s of data.sources) {
-        details.append(el("div", "source", `${s.file_name}  “${s.text}”`));
+    const data = await res.json().catch(() => ({}));
+    const secs = ((performance.now() - started) / 1000).toFixed(1);
+    if (!res.ok) {
+      answer.className = "answer err";
+      answer.textContent = data.error || data.message || `오류가 발생했어요 (HTTP ${res.status}).`;
+    } else {
+      answer.className = data.status === "no_evidence" ? "answer none" : "answer";
+      answer.textContent = data.answer;
+      if (data.sources && data.sources.length) {
+        const details = el("details");
+        details.append(el("summary", "", `근거 보기 (${data.sources.length})`));
+        for (const s of data.sources) {
+          const line = el("div", "source");
+          line.append(document.createTextNode(`${s.file_name}  “${s.text}”  `));
+          line.append(el("code", "", s.source_id));
+          details.append(line);
+        }
+        item.append(details);
       }
-      result.append(details);
     }
+    item.append(el("div", "meta", `응답 시간 ${secs}초`));
   } catch (err) {
-    result.replaceChildren(el("p", "error", `오류: ${err.message}`));
+    answer.className = "answer err";
+    answer.textContent = `요청에 실패했어요: ${err.message}`;
   } finally {
     sendBtn.disabled = false;
   }
+}
+
+form.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const q = input.value.trim();
+  if (q) ask(q);
+});
+document.getElementById("examples").addEventListener("click", (ev) => {
+  if (ev.target.tagName === "BUTTON") { input.value = ev.target.textContent; ask(input.value); }
 });
 </script>
 </body>

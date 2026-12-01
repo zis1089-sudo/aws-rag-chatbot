@@ -1,29 +1,68 @@
-"""질문 처리 Lambda (2주차 테스트 버전).
+"""질문 처리 Lambda (3주차: RAG).
 
-API Gateway(POST /ask)로 질문을 받아, DynamoDB 조각 테이블에서 시험용 문장 하나를 읽어
-고정 답변과 함께 돌려준다. API Gateway -> Lambda -> DynamoDB 연결과 IAM 권한을 확인하는 용도다.
-3주차에 BGE-M3 검색과 EXAONE 답변 생성으로 바꾼다.
+흐름
+  1. 질문을 BGE-M3로 벡터화
+  2. 조각 테이블 전체를 Scan해 문장 벡터와 코사인 유사도 계산
+  3. 가장 높은 유사도가 기준값 이상이면 상위 TOP_K개를 모두 선택, 미만이면 "근거 없음"
+  4. EXAONE에 질문과 문장(출처 ID 포함)을 주고 {"answer", "source_ids"} JSON으로 답을 받음
+  5. 모델이 댄 출처 ID가 3단계에서 고른 문장인지 확인하고, DB의 원문을 근거로 돌려줌
 
 환경 변수
-  TABLE_NAME    조각 테이블 이름 (예: deptroom-chunks)
-  ALLOW_ORIGIN  CORS 허용 주소 (웹 버킷 주소)
+  TABLE_NAME, ALLOW_ORIGIN
+  MODEL_URL       모델 서버(내부 ALB) 주소
+  EMBED_MODEL     기본 bge-m3
+  CHAT_MODEL      기본 exaone3.5:2.4b
+  TOP_K           기본 7
+  MIN_SCORE       근거가 있다고 볼 최고 유사도, 기본 0.5 (테스트 질문으로 조정)
+  MODEL_TIMEOUT   모델 호출 제한 시간(초), 기본 25
 """
 import json
 import logging
+import math
 import os
+import socket
+import struct
 import time
+import urllib.error
+import urllib.request
 
 import boto3
 
 TABLE_NAME = os.environ["TABLE_NAME"]
 ALLOW_ORIGIN = os.environ.get("ALLOW_ORIGIN", "*")
+MODEL_URL = os.environ.get("MODEL_URL", "").rstrip("/")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "bge-m3")
+CHAT_MODEL = os.environ.get("CHAT_MODEL", "exaone3.5:2.4b")
+TOP_K = int(os.environ.get("TOP_K", "7"))
+MIN_SCORE = float(os.environ.get("MIN_SCORE", "0.5"))
+MODEL_TIMEOUT = float(os.environ.get("MODEL_TIMEOUT", "25"))
+MAX_QUESTION_LEN = 300
 
-# 시험용으로 읽어 올 문장 (3단계에서 테이블에 넣어 둔 항목)
-TEST_KEY = {"file_name": "대여품목.txt", "sentence_no": 1}
+NO_EVIDENCE = "안내문으로는 확인할 수 없어요. 학과방 운영진에게 문의해 주세요."
+MODEL_UNAVAILABLE = ("지금은 모델 서버가 꺼져 있거나 준비 중이에요. "
+                     "비용 절감을 위해 시연 시간에만 운영합니다. 잠시 후 다시 시도해 주세요.")
+
+SYSTEM_PROMPT = (
+    "너는 학과방 물품 대여 안내 챗봇이다. 아래 '근거 문장'에 적힌 내용만 사용해 답한다. "
+    "근거 문장에 없는 사실은 지어내지 않는다. "
+    "답은 한국어 존댓말로 한두 문장으로 쓴다.\n"
+    "규칙:\n"
+    "1. 질문이 묻는 것(남은 수량, 벌금, 다른 물품 등)이 근거 문장에 직접 적혀 있지 않으면 "
+    "answer를 \"확인 불가\"로, source_ids를 []로 한다.\n"
+    "2. 우산과 충전기는 반납 규칙이 다르다. 섞지 말고 질문한 물품의 문장을 쓴다.\n"
+    "3. 운영일은 월요일부터 금요일까지이며 공휴일은 아니다. 금요일의 다음 운영일은 월요일이다.\n"
+    "4. 질문의 내용이 근거 문장과 다르면 \"아니요\"로 시작해 바로잡는다.\n"
+    "반드시 다음 JSON 형식으로만 답한다: "
+    "{\"answer\": \"답변\", \"source_ids\": [\"답에 실제로 쓴 근거 문장의 ID\"]}"
+)
 
 table = boto3.resource("dynamodb").Table(TABLE_NAME)
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
+
+
+class ModelUnavailable(Exception):
+    pass
 
 
 def _response(status_code, body):
@@ -39,9 +78,88 @@ def _response(status_code, body):
     }
 
 
+def _post(path, payload, timeout):
+    if not MODEL_URL:
+        raise ModelUnavailable("MODEL_URL is empty")
+    req = urllib.request.Request(f"{MODEL_URL}{path}", data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # ALB는 대상(모델 서버)이 없으면 502/503을 돌려준다.
+        if e.code in (502, 503, 504):
+            raise ModelUnavailable(f"model server HTTP {e.code}") from e
+        raise
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+        raise ModelUnavailable(str(e)) from e
+
+
+def embed(text):
+    return _post("/api/embed", {"model": EMBED_MODEL, "input": text, "keep_alive": -1}, 10)["embeddings"][0]
+
+
+def from_binary(blob):
+    data = blob.value if hasattr(blob, "value") else bytes(blob)
+    return struct.unpack(f"<{len(data) // 4}f", data)
+
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def load_chunks():
+    items, kwargs = [], {"ProjectionExpression": "source_id, file_name, sentence_no, #t, embedding",
+                         "ExpressionAttributeNames": {"#t": "text"}}
+    while True:
+        page = table.scan(**kwargs)
+        items.extend(i for i in page["Items"] if "embedding" in i)
+        if "LastEvaluatedKey" not in page:
+            return items
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def retrieve(question):
+    qvec = embed(question)
+    scored = []
+    for item in load_chunks():
+        scored.append((cosine(qvec, from_binary(item["embedding"])), item))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top_score = scored[0][0] if scored else 0.0
+    # 안내문이 7문장뿐이라, 최고 점수가 기준을 넘으면 낮은 문장도 버리지 않는다(거르면 정답 문장이 빠졌다).
+    picked = scored[:TOP_K] if top_score >= MIN_SCORE else []
+    return picked, top_score
+
+
+def generate(question, picked):
+    context_lines = "\n".join(f"[{i['source_id']}] {i['text']}" for _, i in picked)
+    user = f"근거 문장:\n{context_lines}\n\n질문: {question}"
+    res = _post("/api/chat", {
+        "model": CHAT_MODEL,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],
+        "format": "json",
+        "stream": False,
+        "keep_alive": -1,
+        "options": {"temperature": 0, "num_predict": 200},
+    }, MODEL_TIMEOUT)
+    content = res.get("message", {}).get("content", "")
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return None, []
+    answer = str(parsed.get("answer", "")).strip()
+    ids = parsed.get("source_ids") or []
+    if isinstance(ids, str):
+        ids = [ids]
+    return answer, [str(x).strip().strip("[]") for x in ids]
+
+
 def handler(event, context):
     started = time.time()
-    status = "answer"
+    log = {"request_id": getattr(context, "aws_request_id", None), "status": "answer"}
     try:
         try:
             payload = json.loads(event.get("body") or "{}")
@@ -49,37 +167,42 @@ def handler(event, context):
             payload = {}
         question = str(payload.get("question", "")).strip()
         if not question:
-            status = "bad_request"
+            log["status"] = "bad_request"
             return _response(400, {"error": "question 값이 비어 있습니다."})
+        if len(question) > MAX_QUESTION_LEN:
+            log["status"] = "bad_request"
+            return _response(400, {"error": f"질문은 {MAX_QUESTION_LEN}자 이내로 입력해 주세요."})
 
-        item = table.get_item(Key=TEST_KEY).get("Item")
-        if not item:
-            status = "no_evidence"
-            return _response(200, {
-                "question": question,
-                "answer": "안내문으로는 확인할 수 없어요. 학과방 운영진에게 문의해 주세요.",
-                "sources": [],
-            })
+        picked, top_score = retrieve(question)
+        log["top_score"] = round(top_score, 4)
+        log["retrieved"] = len(picked)
+        if not picked:
+            log["status"] = "no_evidence"
+            return _response(200, {"question": question, "answer": NO_EVIDENCE, "sources": [], "status": "no_evidence"})
 
-        file_name = item["file_name"]
-        sentence_no = int(item["sentence_no"])  # DynamoDB 숫자는 Decimal로 온다
-        return _response(200, {
-            "question": question,
-            "answer": "테스트 응답입니다. API Gateway, Lambda, DynamoDB 연결이 정상입니다.",
-            "sources": [{
-                "source_id": f"{file_name}#{sentence_no}",
-                "file_name": file_name,
-                "text": item["text"],
-            }],
-        })
+        answer, ids = generate(question, picked)
+        by_id = {i["source_id"]: i for _, i in picked}
+        valid_ids = [x for x in dict.fromkeys(ids) if x in by_id]
+        if not answer or "확인 불가" in answer or not valid_ids:
+            log["status"] = "no_evidence"
+            log["model_ids_valid"] = bool(valid_ids)
+            return _response(200, {"question": question, "answer": NO_EVIDENCE, "sources": [], "status": "no_evidence"})
+
+        sources = [{
+            "source_id": x,
+            "file_name": by_id[x]["file_name"],
+            "text": by_id[x]["text"],  # 모델이 쓴 문장이 아니라 DB에 저장된 원문
+        } for x in valid_ids]
+        return _response(200, {"question": question, "answer": answer, "sources": sources, "status": "answer"})
+    except ModelUnavailable as e:
+        log["status"] = "model_unavailable"
+        log["detail"] = str(e)[:200]
+        return _response(503, {"error": MODEL_UNAVAILABLE, "status": "model_unavailable"})
     except Exception:
-        status = "error"
+        log["status"] = "error"
         logger.exception("request failed")
         return _response(500, {"error": "서버 오류가 발생했습니다."})
     finally:
-        # 기획서대로 요청 ID, 처리 시간, 결과 상태만 남기고 질문 내용은 기록하지 않는다.
-        logger.info(json.dumps({
-            "request_id": getattr(context, "aws_request_id", None),
-            "duration_ms": round((time.time() - started) * 1000),
-            "status": status,
-        }))
+        # 질문 원문은 기록하지 않는다(요청 ID, 처리 시간, 결과 상태, 검색 점수만).
+        log["duration_ms"] = round((time.time() - started) * 1000)
+        logger.info(json.dumps(log, ensure_ascii=False))
