@@ -14,13 +14,21 @@
   CHAT_MODEL      기본 exaone3.5:2.4b
   TOP_K           기본 7
   MIN_SCORE       근거가 있다고 볼 최고 유사도, 기본 0.5 (테스트 질문으로 조정)
-  MODEL_TIMEOUT   모델 호출 제한 시간(초), 기본 25
+  MODEL_TIMEOUT   답변 생성 호출 제한 시간(초), 기본 25. 임베딩 호출은 EMBED_TIMEOUT(10초).
+                  어느 호출이든 'Lambda 남은 시간 - 3초'를 넘지 않는다. 남은 시간이 3초 이하면
+                  모델을 부르지 않고 model_timeout으로 처리한다(Lambda 강제 종료 전에 504를 돌려주려는 것).
+
+로그(요청마다 JSON 한 줄, 질문 원문은 기록하지 않음)
+  status      answer / no_evidence / bad_request / model_timeout / model_unavailable / error
+  embed_ms    질문 벡터화 시간, chat_ms 답변 생성 시간(모델을 부르지 않았으면 0)
+  cited       답에 붙여 돌려준 출처 수
+  그 밖에 request_id, top_score, retrieved, model_ids_valid, detail, duration_ms
 """
+import contextlib
 import json
 import logging
 import math
 import os
-import socket
 import struct
 import time
 import urllib.error
@@ -36,11 +44,13 @@ CHAT_MODEL = os.environ.get("CHAT_MODEL", "exaone3.5:2.4b")
 TOP_K = int(os.environ.get("TOP_K", "7"))
 MIN_SCORE = float(os.environ.get("MIN_SCORE", "0.5"))
 MODEL_TIMEOUT = float(os.environ.get("MODEL_TIMEOUT", "25"))
+EMBED_TIMEOUT = 10
 MAX_QUESTION_LEN = 300
 
 NO_EVIDENCE = "안내문으로는 확인할 수 없어요. 학과방 운영진에게 문의해 주세요."
 MODEL_UNAVAILABLE = ("지금은 모델 서버가 꺼져 있거나 준비 중이에요. "
                      "비용 절감을 위해 시연 시간에만 운영합니다. 잠시 후 다시 시도해 주세요.")
+MODEL_SLOW = "요청이 몰려 답변이 늦어지고 있어요. 잠시 후 다시 시도해 주세요."
 
 SYSTEM_PROMPT = (
     "너는 학과방 물품 대여 안내 챗봇이다. 아래 '근거 문장'에 적힌 내용만 사용해 답한다. "
@@ -61,8 +71,30 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
-class ModelUnavailable(Exception):
+class ModelUnavailable(Exception):  # 연결 실패, 서버 꺼짐
     pass
+
+
+class ModelTimeout(Exception):  # 연결은 됐지만 제한 시간 안에 답이 없음
+    pass
+
+
+@contextlib.contextmanager
+def timed(log, key):
+    """모델 호출에 걸린 시간(ms)을 log[key]에 남긴다. 호출이 실패해도 걸린 시간은 남는다."""
+    t = time.time()
+    try:
+        yield
+    finally:
+        log[key] = round((time.time() - t) * 1000)
+
+
+def budget(context, cap):
+    """모델 호출 제한 시간(초) = min(cap, Lambda 남은 시간 - 3초). 남은 시간이 3초 이하면 호출하지 않고 시간 초과로 본다."""
+    left = context.get_remaining_time_in_millis() / 1000 - 3 if context else cap  # context 없이 부르는 로컬 실행용
+    if left <= 0:
+        raise ModelTimeout("lambda time budget exhausted")
+    return min(cap, left)
 
 
 def _response(status_code, body):
@@ -87,16 +119,20 @@ def _post(path, payload, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as res:
             return json.loads(res.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        # ALB는 대상(모델 서버)이 없으면 502/503을 돌려준다.
-        if e.code in (502, 503, 504):
+        # ALB는 대상(모델 서버)이 없으면 502/503, 대상이 제때 답하지 않으면 504를 돌려준다.
+        if e.code == 504:
+            raise ModelTimeout("model server HTTP 504") from e
+        if e.code in (502, 503):
             raise ModelUnavailable(f"model server HTTP {e.code}") from e
         raise
-    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+    except TimeoutError as e:  # 연결 뒤 응답 대기 시간 초과(socket.timeout과 같은 클래스)
+        raise ModelTimeout(str(e)) from e
+    except (urllib.error.URLError, ConnectionError) as e:  # 연결 거부, 이름 해석 실패, 연결 단계 시간 초과
         raise ModelUnavailable(str(e)) from e
 
 
-def embed(text):
-    return _post("/api/embed", {"model": EMBED_MODEL, "input": text, "keep_alive": -1}, 10)["embeddings"][0]
+def embed(text, timeout):
+    return _post("/api/embed", {"model": EMBED_MODEL, "input": text, "keep_alive": -1}, timeout)["embeddings"][0]
 
 
 def from_binary(blob):
@@ -122,8 +158,9 @@ def load_chunks():
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
-def retrieve(question):
-    qvec = embed(question)
+def retrieve(question, log, context):
+    with timed(log, "embed_ms"):
+        qvec = embed(question, budget(context, EMBED_TIMEOUT))
     scored = []
     for item in load_chunks():
         scored.append((cosine(qvec, from_binary(item["embedding"])), item))
@@ -134,7 +171,7 @@ def retrieve(question):
     return picked, top_score
 
 
-def generate(question, picked):
+def generate(question, picked, timeout):
     context_lines = "\n".join(f"[{i['source_id']}] {i['text']}" for _, i in picked)
     user = f"근거 문장:\n{context_lines}\n\n질문: {question}"
     res = _post("/api/chat", {
@@ -144,7 +181,7 @@ def generate(question, picked):
         "stream": False,
         "keep_alive": -1,
         "options": {"temperature": 0, "num_predict": 200},
-    }, MODEL_TIMEOUT)
+    }, timeout)
     content = res.get("message", {}).get("content", "")
     try:
         parsed = json.loads(content)
@@ -159,7 +196,8 @@ def generate(question, picked):
 
 def handler(event, context):
     started = time.time()
-    log = {"request_id": getattr(context, "aws_request_id", None), "status": "answer"}
+    log = {"request_id": getattr(context, "aws_request_id", None), "status": "answer",
+           "embed_ms": 0, "chat_ms": 0, "cited": 0}
     try:
         try:
             payload = json.loads(event.get("body") or "{}")
@@ -173,14 +211,15 @@ def handler(event, context):
             log["status"] = "bad_request"
             return _response(400, {"error": f"질문은 {MAX_QUESTION_LEN}자 이내로 입력해 주세요."})
 
-        picked, top_score = retrieve(question)
+        picked, top_score = retrieve(question, log, context)
         log["top_score"] = round(top_score, 4)
         log["retrieved"] = len(picked)
         if not picked:
             log["status"] = "no_evidence"
             return _response(200, {"question": question, "answer": NO_EVIDENCE, "sources": [], "status": "no_evidence"})
 
-        answer, ids = generate(question, picked)
+        with timed(log, "chat_ms"):
+            answer, ids = generate(question, picked, budget(context, MODEL_TIMEOUT))
         by_id = {i["source_id"]: i for _, i in picked}
         valid_ids = [x for x in dict.fromkeys(ids) if x in by_id]
         if not answer or "확인 불가" in answer or not valid_ids:
@@ -188,12 +227,17 @@ def handler(event, context):
             log["model_ids_valid"] = bool(valid_ids)
             return _response(200, {"question": question, "answer": NO_EVIDENCE, "sources": [], "status": "no_evidence"})
 
+        log["cited"] = len(valid_ids)
         sources = [{
             "source_id": x,
             "file_name": by_id[x]["file_name"],
             "text": by_id[x]["text"],  # 모델이 쓴 문장이 아니라 DB에 저장된 원문
         } for x in valid_ids]
         return _response(200, {"question": question, "answer": answer, "sources": sources, "status": "answer"})
+    except ModelTimeout as e:
+        log["status"] = "model_timeout"
+        log["detail"] = str(e)[:200]
+        return _response(504, {"error": MODEL_SLOW, "status": "model_timeout"})
     except ModelUnavailable as e:
         log["status"] = "model_unavailable"
         log["detail"] = str(e)[:200]
